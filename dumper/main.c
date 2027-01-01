@@ -1,5 +1,5 @@
 /*
- * r6s_dump v5 - ps5-payload-sdk payload: dump the main module of a RUNNING game
+ * r6s_dump v6 - ps5-payload-sdk payload: dump the main module of a RUNNING game
  * from memory to /data/r6s_dump/ (falls back to USB / /tmp, see out_candidates).
  *
  * Facts this version is built on (all taken from a user-supplied log of another
@@ -200,6 +200,15 @@ typedef struct region {
   int prot;
 } region_t;
 
+/* Runtime VAs (this launch only) of libScePad exports in the game process, and the
+ * aligned 8-byte slots in readable image regions whose value equals one of them. */
+#define NSYM 2
+static const char *pad_syms[NSYM] = {"scePadReadState", "scePadRead"};
+static unsigned long pad_addr[NSYM];
+#define MAX_HITS 32
+static unsigned long hit_rva[NSYM][MAX_HITS];
+static int hit_n[NSYM];
+
 int
 main(void) {
   static uint8_t buf[CHUNK];
@@ -231,12 +240,12 @@ main(void) {
   }
   if(!outdir[0]) {
     char m[400];
-    snprintf(m, sizeof m, "r6s_dump v5 FAIL no writable output dir: %s", why);
+    snprintf(m, sizeof m, "r6s_dump v6 FAIL no writable output dir: %s", why);
     fputs(m, stdout);
     notify(m);
     return -1;
   }
-  say("r6s_dump v5 start: out=%s uid=%d (skipped: %s)\n", outdir, (int)getuid(), why[0] ? why : "none");
+  say("r6s_dump v6 start: out=%s uid=%d (skipped: %s)\n", outdir, (int)getuid(), why[0] ? why : "none");
   say("built %s %s title %s\n", __DATE__, __TIME__, DUMP_TITLE_ID);
 
   pid_t pid = find_pid();
@@ -293,6 +302,19 @@ main(void) {
   size_t size = img_end - base;
   say("pid %d base %#lx size %#zx in %d contiguous regions\n", pid, (unsigned long)base, size, nreg);
 
+  {
+    unsigned int h = 0;
+    if(kernel_dynlib_handle(pid, "libScePad.sprx", &h) == 0) {
+      say("libScePad.sprx handle %u mapbase %#lx (runtime VA)\n", h, kernel_dynlib_mapbase_addr(pid, h));
+      for(int k=0; k<NSYM; k++) {
+        pad_addr[k] = kernel_dynlib_dlsym(pid, h, pad_syms[k]);
+        say("%s = %#lx (runtime VA, 0 = not resolved)\n", pad_syms[k], pad_addr[k]);
+      }
+    } else {
+      say("kernel_dynlib_handle(libScePad.sprx) failed errno %d: pad slot search disabled\n", errno);
+    }
+  }
+
   int fd = open(P("main_module.bin"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   FILE *mf = fopen(P("meta.txt"), "w");
   if(fd < 0 || !mf) {
@@ -300,27 +322,42 @@ main(void) {
     return -1;
   }
   fprintf(mf, "title_id=%s\npid=%d\nbase_va=%#lx (runtime VA, changes per launch)\nsize=%#zx\n"
-              "regions (rva_start rva_end orig_prot mprotect_read zero_pages/pages failed_reads):\n",
+              "regions (rva_start rva_end orig_prot skipped_unreadable zero_pages/pages failed_reads):\n",
           DUMP_TITLE_ID, pid, (unsigned long)base, size);
 
   size_t total_fail = 0, total_zero = 0;
   for(int r=0; r<nreg; r++) {
     size_t rsz = reg[r].end - reg[r].start;
-    int fixed = 0;
-    if(!(reg[r].prot & PROT_READ)) {
-      if(kernel_mprotect(pid, (intptr_t)reg[r].start, rsz, reg[r].prot | PROT_READ)) {
-        say("region %d: kernel_mprotect(+R) FAILED, contents will be zeros\n", r);
-      } else {
-        fixed = 1;
-      }
+      /* v6: execute-only regions are NOT made readable any more. In the v5 run the code region
+     * came back 100% zero even after mprotect(+R) (rc 0), so changing the running game's page
+     * protection bought nothing and only added crash risk. They are written as zeros and listed
+     * as skipped in meta.txt. */
+    int skip = !(reg[r].prot & PROT_READ);
+    if(skip) {
+      say("region %d: prot %#x not readable, skipped (written as zeros)\n", r, reg[r].prot);
     }
     size_t fail = 0, zero = 0, pages = 0;
     for(size_t off=0; off<rsz; off+=CHUNK) {
       size_t n = rsz - off < CHUNK ? rsz - off : CHUNK;
-      if(mdbg_copyout(pid, (intptr_t)(reg[r].start + off), buf, n)) {
+      if(skip) {
+        memset(buf, 0, n);
+        zero++;
+      } else if(mdbg_copyout(pid, (intptr_t)(reg[r].start + off), buf, n)) {
         memset(buf, 0, n);
         fail++;
       } else {
+        for(int k=0; k<NSYM; k++) {
+          if(!pad_addr[k]) {
+            continue;
+          }
+          for(size_t i=0; i+8<=n; i+=8) {
+            unsigned long v;
+            memcpy(&v, buf + i, 8);
+            if(v == pad_addr[k] && hit_n[k] < MAX_HITS) {
+              hit_rva[k][hit_n[k]++] = (unsigned long)(reg[r].start + off + i - base);
+            }
+          }
+        }
         size_t z = 0;
         while(z < n && !buf[z]) {
           z++;
@@ -333,17 +370,23 @@ main(void) {
         return -1;
       }
     }
-    if(fixed && kernel_mprotect(pid, (intptr_t)reg[r].start, rsz, reg[r].prot)) {
-      say("region %d: WARNING could not restore original prot %#x\n", r, reg[r].prot);
-    }
-    fprintf(mf, "%#lx %#lx prot=%#x mprotect_read=%d zero=%zu/%zu fail=%zu\n",
+    fprintf(mf, "%#lx %#lx prot=%#x skipped_unreadable=%d zero=%zu/%zu fail=%zu\n",
             (unsigned long)(reg[r].start - base), (unsigned long)(reg[r].end - base),
-            reg[r].prot, fixed, zero, pages, fail);
-    say("region %d rva %#lx-%#lx prot=%#x mprotect_read=%d zero_pages=%zu/%zu failed=%zu\n", r,
-        (unsigned long)(reg[r].start - base), (unsigned long)(reg[r].end - base), reg[r].prot, fixed,
+            reg[r].prot, skip, zero, pages, fail);
+    say("region %d rva %#lx-%#lx prot=%#x skipped_unreadable=%d zero_pages=%zu/%zu failed=%zu\n", r,
+        (unsigned long)(reg[r].start - base), (unsigned long)(reg[r].end - base), reg[r].prot, skip,
         zero, pages, fail);
     total_fail += fail;
     total_zero += zero;
+  }
+  for(int k=0; k<NSYM; k++) {
+    fprintf(mf, "%s runtime_va=%#lx (this launch only); slots holding that value (RVA from base):", pad_syms[k],
+            pad_addr[k]);
+    for(int i=0; i<hit_n[k]; i++) {
+      fprintf(mf, " %#lx", hit_rva[k][i]);
+    }
+    fprintf(mf, "%s\n", hit_n[k] ? "" : " none found");
+    say("%s: %d slot(s) in readable image regions hold %#lx\n", pad_syms[k], hit_n[k], pad_addr[k]);
   }
   close(fd);
   fclose(mf);
