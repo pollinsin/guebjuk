@@ -1,36 +1,38 @@
 /*
- * r6s_dump - ps5-payload-sdk payload: dump the main module image of a RUNNING
- * game from memory (already decrypted there) to /data/r6s_dump/.
+ * r6s_dump v4 - ps5-payload-sdk payload: dump the main module of a RUNNING game
+ * from memory to /data/r6s_dump/.
  *
- * Nothing build-specific is hard-coded. Inputs (compile-time, override with
- * EXTRA_CFLAGS=-D...):
- *   DUMP_TITLE_ID   title id to look for           (default "PPSA01396")
- *   DUMP_OUT_DIR    output directory               (default "/data/r6s_dump")
- *   DUMP_MAX_BYTES  safety cap for the image       (default 1 GiB)
+ * Facts this version is built on (all taken from a user-supplied log of another
+ * tool run on firmware 0x14420001 with PPSA01396 running, r6s_find_target.log):
+ *   - app-info title_id came back as "01396" (the 4-char "PPSA" prefix is not at
+ *     the offset the SDK sample struct assumes)  -> match the id anywhere in the
+ *     app-info buffer, full or without prefix, and log the raw bytes.
+ *   - kernel_dynlib_handle(pid,"eboot.bin") = 0 and kernel_dynlib_mapbase_addr(pid,0)
+ *     equals the start of the first vmmap entry.
+ *   - every vmmap path is empty -> the image is the chain of entries that touch
+ *     each other (start == previous end) beginning at the base.
+ *   - the text entry is prot=0x4 (execute-only); a plain read returned all zeros
+ *     with rc=0. So execute-only entries are temporarily made readable with
+ *     kernel_mprotect(prot|PROT_READ), read, and restored to the original prot.
  *
- * Outputs:
- *   main_module.bin  raw bytes from module base; unreadable 0x4000 pages are
- *                    zero-filled and listed in meta.txt (so "0" never hides
- *                    "unreadable")
- *   vmmap.txt        whole VM map of the process: start end prot path  (RUNTIME VA)
- *   meta.txt         pid, title id, base VA, dumped size, failed pages
- *   param.json       raw copy of the first readable candidate path (UNVERIFIED
- *                    candidates; no parsing) so the game version can be checked
- *
- * The base VA is a runtime address: it changes every launch. Offsets derived
- * later are RVA = VA - base, always relative to the base in meta.txt.
+ * Inputs (compile-time): DUMP_TITLE_ID (default "PPSA01396"), DUMP_OUT_DIR
+ * (default "/data/r6s_dump"), DUMP_MAX_BYTES (default 1 GiB).
+ * Outputs: main_module.bin (offset in file == RVA from base), vmmap.txt,
+ * meta.txt (per-region table, zero-page counts), log.txt, param.json.
+ * All VAs are runtime addresses (change per launch); RVA = VA - base_va.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/user.h>
-#include <stdarg.h>
 #include <unistd.h>
 
 #include <ps5/kernel.h>
@@ -46,6 +48,7 @@
 #define DUMP_MAX_BYTES (1ULL << 30)
 #endif
 #define CHUNK 0x4000u
+#define MAX_REGIONS 64
 
 typedef struct app_info {
   uint32_t app_id;
@@ -57,7 +60,6 @@ typedef struct app_info {
 
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
-/* Same call/struct as the SDK's samples/notify: on-screen console notification. */
 typedef struct notify_request {
   char useless1[45];
   char message[3075];
@@ -73,16 +75,7 @@ notify(const char *msg) {
   sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
 }
 
-/* Candidates only: none of these paths is verified. The first that opens wins. */
-static const char *param_candidates[] = {
-  "/user/app/" DUMP_TITLE_ID "/sce_sys/param.json",
-  "/system_data/priv/appmeta/" DUMP_TITLE_ID "/param.json",
-  "/user/appmeta/" DUMP_TITLE_ID "/param.json",
-  0
-};
-
-/* Log to stdout AND to DUMP_OUT_DIR/log.txt (append, flushed) so the log survives
- * loaders that do not show stdout. */
+/* stdout + DUMP_OUT_DIR/log.txt; on-screen notification for key lines. */
 static void
 say(const char *fmt, ...) {
   char line[512];
@@ -92,12 +85,10 @@ say(const char *fmt, ...) {
   va_end(ap);
   fputs(line, stdout);
   fflush(stdout);
-  mkdir(DUMP_OUT_DIR, 0777);
-  /* on-screen only for start, result and errors (not every step) */
-  if(strstr(line, "start:") || strstr(line, "done:") || strstr(line, "failed") ||
-     strstr(line, "not running") || strstr(line, "refusing") || strstr(line, "returned 0")) {
+  if(strstr(line, "start:") || strstr(line, "done:") || strstr(line, "FAIL")) {
     notify(line);
   }
+  mkdir(DUMP_OUT_DIR, 0777);
   FILE *f = fopen(DUMP_OUT_DIR "/log.txt", "a");
   if(f) {
     fputs(line, f);
@@ -105,20 +96,41 @@ say(const char *fmt, ...) {
   }
 }
 
+/* Candidates only; none verified. First readable wins. */
+static const char *param_candidates[] = {
+  "/user/app/" DUMP_TITLE_ID "/sce_sys/param.json",
+  "/system_data/priv/appmeta/" DUMP_TITLE_ID "/param.json",
+  "/user/appmeta/" DUMP_TITLE_ID "/param.json",
+  0
+};
+
+static int
+has(const uint8_t *buf, size_t len, const char *needle) {
+  size_t n = strlen(needle);
+  for(size_t i=0; i+n<=len; i++) {
+    if(!memcmp(buf+i, needle, n)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static pid_t
 find_pid(void) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+  static const char title[] = DUMP_TITLE_ID;
+  const char *tail = sizeof title > 5 ? &title[4] : title;   /* id without the 4-char prefix */
   app_info_t ai;
   size_t sz = 0;
   pid_t found = -1;
   char *buf;
 
   if(sysctl(mib, 4, NULL, &sz, NULL, 0) || !(buf=malloc(sz))) {
-    say("%s failed: errno %d\n", "sysctl(KERN_PROC_PROC)", errno);
+    say("FAIL sysctl(KERN_PROC_PROC) errno %d\n", errno);
     return -1;
   }
   if(sysctl(mib, 4, buf, &sz, NULL, 0)) {
-    say("%s failed: errno %d\n", "sysctl(KERN_PROC_PROC)", errno);
+    say("FAIL sysctl(KERN_PROC_PROC) errno %d\n", errno);
     free(buf);
     return -1;
   }
@@ -129,9 +141,15 @@ find_pid(void) {
     if(sceKernelGetAppInfo(ki->ki_pid, &ai)) {
       continue;
     }
-    if(!strncmp(ai.title_id, DUMP_TITLE_ID, sizeof ai.title_id)) {
-      found = ki->ki_pid;
-      break;
+    if(has((const uint8_t*)&ai, sizeof ai, DUMP_TITLE_ID) || has((const uint8_t*)&ai, sizeof ai, tail)) {
+      char hex[3*48+1];
+      for(int i=0; i<48; i++) {
+        snprintf(hex+3*i, 4, "%02x ", ((uint8_t*)&ai)[i]);
+      }
+      say("match pid %d comm %s app_info[0..48]: %s\n", ki->ki_pid, ki->ki_comm, hex);
+      if(found < 0) {
+        found = ki->ki_pid;
+      }
     }
   }
   free(buf);
@@ -139,8 +157,8 @@ find_pid(void) {
 }
 
 static void
-copy_param(const char *dir) {
-  char out[256], data[0x4000];
+copy_param(void) {
+  char data[0x4000];
   for(int i=0; param_candidates[i]; i++) {
     int in = open(param_candidates[i], O_RDONLY);
     if(in < 0) {
@@ -151,8 +169,7 @@ copy_param(const char *dir) {
     if(n <= 0) {
       continue;
     }
-    snprintf(out, sizeof out, "%s/param.json", dir);
-    int o = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int o = open(DUMP_OUT_DIR "/param.json", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if(o >= 0) {
       write(o, data, (size_t)n);
       close(o);
@@ -160,45 +177,49 @@ copy_param(const char *dir) {
       return;
     }
   }
-  say("%s\n", "param.json: no candidate path readable (version must be confirmed another way)");
+  say("param.json: no candidate path readable (confirm the game version another way)\n");
 }
+
+typedef struct region {
+  uintptr_t start, end;
+  int prot;
+} region_t;
 
 int
 main(void) {
-  char path[256];
-  say("r6s_dump start: title %s, out %s\n", DUMP_TITLE_ID, DUMP_OUT_DIR);
+  static uint8_t buf[CHUNK];
+  region_t reg[MAX_REGIONS];
+  int nreg = 0;
+
+  say("r6s_dump v4 start: title %s, built %s %s\n", DUMP_TITLE_ID, __DATE__, __TIME__);
+
   pid_t pid = find_pid();
   if(pid < 0) {
-    say("title %s not running - start the game first\n", DUMP_TITLE_ID);
+    say("FAIL title %s not running (no process matched) - start the game first\n", DUMP_TITLE_ID);
+    return -1;
+  }
+  uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0x0);
+  if(!base) {
+    say("FAIL pid %d: kernel_dynlib_mapbase_addr(0) returned 0\n", pid);
     return -1;
   }
 
-  uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0x0); /* handle 0 = main module (as used by elfldr.c) */
-  if(!base) {
-    say("pid %d: kernel_dynlib_mapbase_addr(0) returned 0\n", pid);
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+  size_t vsz = 0;
+  char *vbuf = 0;
+  if(sysctl(mib, 4, NULL, &vsz, NULL, 0) || !(vbuf=malloc(vsz + (vsz>>3)))) {
+    say("FAIL vmmap sysctl (size) errno %d: image size unknown, not guessing\n", errno);
+    return -1;
+  }
+  vsz += vsz >> 3;
+  if(sysctl(mib, 4, vbuf, &vsz, NULL, 0)) {
+    say("FAIL vmmap sysctl errno %d: image size unknown, not guessing\n", errno);
     return -1;
   }
 
   mkdir(DUMP_OUT_DIR, 0777);
-
-  /* VM map (RUNTIME VA) */
-  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
-  size_t vsz = 0;
-  char *vbuf = 0;
+  FILE *vf = fopen(DUMP_OUT_DIR "/vmmap.txt", "w");
   uintptr_t img_end = 0;
-  char base_path[sizeof(((struct kinfo_vmentry*)0)->kve_path)] = "";
-  int have_vmmap = !sysctl(mib, 4, NULL, &vsz, NULL, 0) && (vbuf=malloc(vsz + (vsz>>3)));
-  if(have_vmmap) {
-    vsz += vsz >> 3;
-    have_vmmap = !sysctl(mib, 4, vbuf, &vsz, NULL, 0);
-  }
-  if(!have_vmmap) {
-    say("vmmap sysctl failed (errno %d): image size unknown, refusing to guess\n", errno);
-    return -1;
-  }
-  snprintf(path, sizeof path, "%s/vmmap.txt", DUMP_OUT_DIR);
-  FILE *vf = fopen(path, "w");
-  int in_img = 0;
   for(char *p=vbuf; p<vbuf+vsz;) {
     struct kinfo_vmentry *e = (struct kinfo_vmentry*)p;
     p += e->kve_structsize;
@@ -207,63 +228,82 @@ main(void) {
               (e->kve_protection & 1) ? 'r' : '-', (e->kve_protection & 2) ? 'w' : '-',
               (e->kve_protection & 4) ? 'x' : '-', e->kve_path);
     }
-    if(!in_img && e->kve_start <= base && base < e->kve_end) {
-      in_img = 1;
+    if(!img_end && e->kve_start == base) {
+      reg[nreg++] = (region_t){e->kve_start, e->kve_end, e->kve_protection};
       img_end = e->kve_end;
-      strncpy(base_path, e->kve_path, sizeof base_path - 1);
-    } else if(in_img == 1 && e->kve_start == img_end && !strcmp(e->kve_path, base_path) &&
+    } else if(img_end && nreg < MAX_REGIONS && e->kve_start == img_end &&
               (e->kve_end - base) <= DUMP_MAX_BYTES) {
-      img_end = e->kve_end;   /* contiguous entry with the same path */
-    } else if(in_img == 1) {
-      in_img = 2;
+      reg[nreg++] = (region_t){e->kve_start, e->kve_end, e->kve_protection};
+      img_end = e->kve_end;
     }
   }
   if(vf) {
     fclose(vf);
   }
   free(vbuf);
-  if(!img_end || img_end <= base) {
-    say("%s\n", "base VA not found in vmmap: refusing to guess a size");
+  if(!nreg) {
+    say("FAIL no vmmap entry starts at base %#lx: not guessing\n", (unsigned long)base);
     return -1;
   }
   size_t size = img_end - base;
-  say("pid %d base %#lx size %#zx (vmmap path '%s')\n", pid, (unsigned long)base, size, base_path);
+  say("pid %d base %#lx size %#zx in %d contiguous regions\n", pid, (unsigned long)base, size, nreg);
 
-  snprintf(path, sizeof path, "%s/main_module.bin", DUMP_OUT_DIR);
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if(fd < 0) {
-    say("%s failed: errno %d\n", "open main_module.bin", errno);
-    return -1;
-  }
-  snprintf(path, sizeof path, "%s/meta.txt", DUMP_OUT_DIR);
-  FILE *mf = fopen(path, "w");
-  if(!mf) {
-    say("%s failed: errno %d\n", "open meta.txt", errno);
+  int fd = open(DUMP_OUT_DIR "/main_module.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  FILE *mf = fopen(DUMP_OUT_DIR "/meta.txt", "w");
+  if(fd < 0 || !mf) {
+    say("FAIL cannot create output files (errno %d)\n", errno);
     return -1;
   }
   fprintf(mf, "title_id=%s\npid=%d\nbase_va=%#lx (runtime VA, changes per launch)\nsize=%#zx\n"
-              "vmmap_path=%s\nfailed_pages_rva (0x%x each, zero-filled in main_module.bin):\n",
-          DUMP_TITLE_ID, pid, (unsigned long)base, size, base_path, CHUNK);
+              "regions (rva_start rva_end orig_prot mprotect_read zero_pages/pages failed_reads):\n",
+          DUMP_TITLE_ID, pid, (unsigned long)base, size);
 
-  static uint8_t buf[CHUNK];
-  size_t failed = 0;
-  for(size_t off=0; off<size; off+=CHUNK) {
-    size_t n = size - off < CHUNK ? size - off : CHUNK;
-    if(mdbg_copyout(pid, (intptr_t)(base + off), buf, n)) {
-      memset(buf, 0, n);
-      fprintf(mf, "%#zx\n", off);
-      failed++;
+  size_t total_fail = 0, total_zero = 0;
+  for(int r=0; r<nreg; r++) {
+    size_t rsz = reg[r].end - reg[r].start;
+    int fixed = 0;
+    if(!(reg[r].prot & PROT_READ)) {
+      if(kernel_mprotect(pid, (intptr_t)reg[r].start, rsz, reg[r].prot | PROT_READ)) {
+        say("region %d: kernel_mprotect(+R) FAILED, contents will be zeros\n", r);
+      } else {
+        fixed = 1;
+      }
     }
-    if(write(fd, buf, n) != (ssize_t)n) {
-      say("%s failed: errno %d\n", "write main_module.bin", errno);
-      return -1;
+    size_t fail = 0, zero = 0, pages = 0;
+    for(size_t off=0; off<rsz; off+=CHUNK) {
+      size_t n = rsz - off < CHUNK ? rsz - off : CHUNK;
+      if(mdbg_copyout(pid, (intptr_t)(reg[r].start + off), buf, n)) {
+        memset(buf, 0, n);
+        fail++;
+      } else {
+        size_t z = 0;
+        while(z < n && !buf[z]) {
+          z++;
+        }
+        zero += (z == n);
+      }
+      pages++;
+      if(write(fd, buf, n) != (ssize_t)n) {
+        say("FAIL write main_module.bin errno %d\n", errno);
+        return -1;
+      }
     }
+    if(fixed && kernel_mprotect(pid, (intptr_t)reg[r].start, rsz, reg[r].prot)) {
+      say("region %d: WARNING could not restore original prot %#x\n", r, reg[r].prot);
+    }
+    fprintf(mf, "%#lx %#lx prot=%#x mprotect_read=%d zero=%zu/%zu fail=%zu\n",
+            (unsigned long)(reg[r].start - base), (unsigned long)(reg[r].end - base),
+            reg[r].prot, fixed, zero, pages, fail);
+    say("region %d rva %#lx-%#lx prot=%#x mprotect_read=%d zero_pages=%zu/%zu failed=%zu\n", r,
+        (unsigned long)(reg[r].start - base), (unsigned long)(reg[r].end - base), reg[r].prot, fixed,
+        zero, pages, fail);
+    total_fail += fail;
+    total_zero += zero;
   }
   close(fd);
-  fprintf(mf, "failed_pages=%zu of %zu\n", failed, (size + CHUNK - 1) / CHUNK);
   fclose(mf);
-  copy_param(DUMP_OUT_DIR);
-
-  say("done: %s (%zu unreadable page(s), see meta.txt)\n", DUMP_OUT_DIR, failed);
+  copy_param();
+  say("done: %d regions, %zu failed reads, %zu all-zero pages - see %s/meta.txt\n", nreg, total_fail,
+      total_zero, DUMP_OUT_DIR);
   return 0;
 }
