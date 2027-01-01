@@ -1,6 +1,6 @@
 /*
- * r6s_dump v4 - ps5-payload-sdk payload: dump the main module of a RUNNING game
- * from memory to /data/r6s_dump/.
+ * r6s_dump v5 - ps5-payload-sdk payload: dump the main module of a RUNNING game
+ * from memory to /data/r6s_dump/ (falls back to USB / /tmp, see out_candidates).
  *
  * Facts this version is built on (all taken from a user-supplied log of another
  * tool run on firmware 0x14420001 with PPSA01396 running, r6s_find_target.log):
@@ -75,7 +75,23 @@ notify(const char *msg) {
   sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
 }
 
-/* stdout + DUMP_OUT_DIR/log.txt; on-screen notification for key lines. */
+/* Output dir is chosen at runtime: first candidate where mkdir + creating a file works.
+ * errno of each failed candidate is kept and shown in the notification. */
+static const char *out_candidates[] = {
+  DUMP_OUT_DIR, "/mnt/usb0/r6s_dump", "/mnt/usb1/r6s_dump", "/tmp/r6s_dump", 0
+};
+static char outdir[64];
+static char pathbuf[4][96];
+static int pathi;
+
+static const char *
+P(const char *name) {
+  char *b = pathbuf[pathi++ & 3];
+  snprintf(b, 96, "%s/%s", outdir, name);
+  return b;
+}
+
+/* stdout + <outdir>/log.txt; on-screen notification for key lines. */
 static void
 say(const char *fmt, ...) {
   char line[512];
@@ -88,8 +104,7 @@ say(const char *fmt, ...) {
   if(strstr(line, "start:") || strstr(line, "done:") || strstr(line, "FAIL")) {
     notify(line);
   }
-  mkdir(DUMP_OUT_DIR, 0777);
-  FILE *f = fopen(DUMP_OUT_DIR "/log.txt", "a");
+  FILE *f = outdir[0] ? fopen(P("log.txt"), "a") : 0;
   if(f) {
     fputs(line, f);
     fclose(f);
@@ -169,7 +184,7 @@ copy_param(void) {
     if(n <= 0) {
       continue;
     }
-    int o = open(DUMP_OUT_DIR "/param.json", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int o = open(P("param.json"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if(o >= 0) {
       write(o, data, (size_t)n);
       close(o);
@@ -191,7 +206,38 @@ main(void) {
   region_t reg[MAX_REGIONS];
   int nreg = 0;
 
-  say("r6s_dump v4 start: title %s, built %s %s\n", DUMP_TITLE_ID, __DATE__, __TIME__);
+  char why[256] = "";
+  for(int i=0; out_candidates[i]; i++) {
+    int e = 0;
+    if(mkdir(out_candidates[i], 0777) && errno != EEXIST) {
+      e = errno;
+    } else {
+      char t[96];
+      snprintf(t, sizeof t, "%s/.w", out_candidates[i]);
+      int o = open(t, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if(o < 0) {
+        e = errno;
+      } else {
+        close(o);
+        unlink(t);
+      }
+    }
+    if(!e) {
+      strncpy(outdir, out_candidates[i], sizeof outdir - 1);
+      break;
+    }
+    size_t l = strlen(why);
+    snprintf(why + l, sizeof why - l, "%s:errno%d ", out_candidates[i], e);
+  }
+  if(!outdir[0]) {
+    char m[400];
+    snprintf(m, sizeof m, "r6s_dump v5 FAIL no writable output dir: %s", why);
+    fputs(m, stdout);
+    notify(m);
+    return -1;
+  }
+  say("r6s_dump v5 start: out=%s uid=%d (skipped: %s)\n", outdir, (int)getuid(), why[0] ? why : "none");
+  say("built %s %s title %s\n", __DATE__, __TIME__, DUMP_TITLE_ID);
 
   pid_t pid = find_pid();
   if(pid < 0) {
@@ -217,8 +263,7 @@ main(void) {
     return -1;
   }
 
-  mkdir(DUMP_OUT_DIR, 0777);
-  FILE *vf = fopen(DUMP_OUT_DIR "/vmmap.txt", "w");
+  FILE *vf = fopen(P("vmmap.txt"), "w");
   uintptr_t img_end = 0;
   for(char *p=vbuf; p<vbuf+vsz;) {
     struct kinfo_vmentry *e = (struct kinfo_vmentry*)p;
@@ -248,8 +293,8 @@ main(void) {
   size_t size = img_end - base;
   say("pid %d base %#lx size %#zx in %d contiguous regions\n", pid, (unsigned long)base, size, nreg);
 
-  int fd = open(DUMP_OUT_DIR "/main_module.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  FILE *mf = fopen(DUMP_OUT_DIR "/meta.txt", "w");
+  int fd = open(P("main_module.bin"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  FILE *mf = fopen(P("meta.txt"), "w");
   if(fd < 0 || !mf) {
     say("FAIL cannot create output files (errno %d)\n", errno);
     return -1;
@@ -304,6 +349,6 @@ main(void) {
   fclose(mf);
   copy_param();
   say("done: %d regions, %zu failed reads, %zu all-zero pages - see %s/meta.txt\n", nreg, total_fail,
-      total_zero, DUMP_OUT_DIR);
+      total_zero, outdir);
   return 0;
 }

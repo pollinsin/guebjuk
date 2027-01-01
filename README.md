@@ -66,7 +66,7 @@ module twice. `PT_SCE_RELRO` becomes a read-only `PT_LOAD`.
 
 ## Dumper (`dumper/`, `dist/r6s_dump.elf`)
 
-Payload that dumps the main module of the running game from memory (decrypted there) to `/data/r6s_dump/`. Current version: v4 (shown in its first notification).
+Payload that dumps the main module of the running game from memory (decrypted there) to `/data/r6s_dump/`. Current version: v5 (shown in its first notification).
 Defaults: title `PPSA01396`, cap 1 GiB (`make -C dumper EXTRA_CFLAGS='-DDUMP_TITLE_ID=\"...\"'`).
 Start the game, send `dist/r6s_dump.elf` to the loader, then copy the folder out: `main_module.bin`, `vmmap.txt`,
 `meta.txt` (pid, runtime base VA, size, unreadable pages), `param.json` (raw, for the game version).
@@ -77,11 +77,11 @@ Status: compiles; **not run on a console**. Unverified assumptions, all from SDK
 - Image size = VM-map entries contiguous from the base with the same path as the first one; check `vmmap.txt` before trusting it.
 - The `param.json` paths are candidates, not verified.
 
-### v4 changes (from a user-supplied log of another tool, firmware 0x14420001, PPSA01396 running)
-- Title id: that log shows `01396` (the `PPSA` prefix is missing at the SDK-sample struct offset) -> v4 matches the id anywhere in the app-info buffer, full or without prefix, and logs the raw bytes.
+### v5 changes (from a user-supplied log of another tool, firmware 0x14420001, PPSA01396 running)
+- Title id: that log shows `01396` (the `PPSA` prefix is missing at the SDK-sample struct offset) -> v5 matches the id anywhere in the app-info buffer, full or without prefix, and logs the raw bytes.
 - Confirmed by the log: `kernel_dynlib_handle(pid,"eboot.bin")`=0; `mapbase` = start of the first vmmap entry
   (`0x58c3c000`, that run only; runtime VA); image = 7 contiguous entries to `0x658b8000` (size `0xCC7C000`).
-- Text entry is execute-only (`prot=0x4`), a plain read gave zeros with rc=0 -> v4 temporarily adds PROT_READ with
+- Text entry is execute-only (`prot=0x4`), a plain read gave zeros with rc=0 -> v5 temporarily adds PROT_READ with
   `kernel_mprotect`, reads, then restores the original protection. `meta.txt` reports zero-page counts per region:
   an all-zero text region means the read did not work.
 - All vmmap paths were empty, so contiguity (start == previous end) defines the image.
