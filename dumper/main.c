@@ -30,6 +30,7 @@
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/user.h>
+#include <stdarg.h>
 #include <unistd.h>
 
 #include <ps5/kernel.h>
@@ -64,6 +65,25 @@ static const char *param_candidates[] = {
   0
 };
 
+/* Log to stdout AND to DUMP_OUT_DIR/log.txt (append, flushed) so the log survives
+ * loaders that do not show stdout. */
+static void
+say(const char *fmt, ...) {
+  char line[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  fputs(line, stdout);
+  fflush(stdout);
+  mkdir(DUMP_OUT_DIR, 0777);
+  FILE *f = fopen(DUMP_OUT_DIR "/log.txt", "a");
+  if(f) {
+    fputs(line, f);
+    fclose(f);
+  }
+}
+
 static pid_t
 find_pid(void) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
@@ -73,11 +93,11 @@ find_pid(void) {
   char *buf;
 
   if(sysctl(mib, 4, NULL, &sz, NULL, 0) || !(buf=malloc(sz))) {
-    perror("sysctl(KERN_PROC_PROC)");
+    say("%s failed: errno %d\n", "sysctl(KERN_PROC_PROC)", errno);
     return -1;
   }
   if(sysctl(mib, 4, buf, &sz, NULL, 0)) {
-    perror("sysctl(KERN_PROC_PROC)");
+    say("%s failed: errno %d\n", "sysctl(KERN_PROC_PROC)", errno);
     free(buf);
     return -1;
   }
@@ -115,25 +135,26 @@ copy_param(const char *dir) {
     if(o >= 0) {
       write(o, data, (size_t)n);
       close(o);
-      printf("param.json copied from candidate %s\n", param_candidates[i]);
+      say("param.json copied from candidate %s\n", param_candidates[i]);
       return;
     }
   }
-  puts("param.json: no candidate path readable (version must be confirmed another way)");
+  say("%s\n", "param.json: no candidate path readable (version must be confirmed another way)");
 }
 
 int
 main(void) {
   char path[256];
+  say("r6s_dump start: title %s, out %s\n", DUMP_TITLE_ID, DUMP_OUT_DIR);
   pid_t pid = find_pid();
   if(pid < 0) {
-    printf("title %s not running - start the game first\n", DUMP_TITLE_ID);
+    say("title %s not running - start the game first\n", DUMP_TITLE_ID);
     return -1;
   }
 
   uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0x0); /* handle 0 = main module (as used by elfldr.c) */
   if(!base) {
-    printf("pid %d: kernel_dynlib_mapbase_addr(0) returned 0\n", pid);
+    say("pid %d: kernel_dynlib_mapbase_addr(0) returned 0\n", pid);
     return -1;
   }
 
@@ -151,7 +172,7 @@ main(void) {
     have_vmmap = !sysctl(mib, 4, vbuf, &vsz, NULL, 0);
   }
   if(!have_vmmap) {
-    printf("vmmap sysctl failed (errno %d): image size unknown, refusing to guess\n", errno);
+    say("vmmap sysctl failed (errno %d): image size unknown, refusing to guess\n", errno);
     return -1;
   }
   snprintf(path, sizeof path, "%s/vmmap.txt", DUMP_OUT_DIR);
@@ -181,22 +202,22 @@ main(void) {
   }
   free(vbuf);
   if(!img_end || img_end <= base) {
-    puts("base VA not found in vmmap: refusing to guess a size");
+    say("%s\n", "base VA not found in vmmap: refusing to guess a size");
     return -1;
   }
   size_t size = img_end - base;
-  printf("pid %d base %#lx size %#zx (vmmap path '%s')\n", pid, (unsigned long)base, size, base_path);
+  say("pid %d base %#lx size %#zx (vmmap path '%s')\n", pid, (unsigned long)base, size, base_path);
 
   snprintf(path, sizeof path, "%s/main_module.bin", DUMP_OUT_DIR);
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if(fd < 0) {
-    perror("open main_module.bin");
+    say("%s failed: errno %d\n", "open main_module.bin", errno);
     return -1;
   }
   snprintf(path, sizeof path, "%s/meta.txt", DUMP_OUT_DIR);
   FILE *mf = fopen(path, "w");
   if(!mf) {
-    perror("open meta.txt");
+    say("%s failed: errno %d\n", "open meta.txt", errno);
     return -1;
   }
   fprintf(mf, "title_id=%s\npid=%d\nbase_va=%#lx (runtime VA, changes per launch)\nsize=%#zx\n"
@@ -213,7 +234,7 @@ main(void) {
       failed++;
     }
     if(write(fd, buf, n) != (ssize_t)n) {
-      perror("write main_module.bin");
+      say("%s failed: errno %d\n", "write main_module.bin", errno);
       return -1;
     }
   }
@@ -222,6 +243,6 @@ main(void) {
   fclose(mf);
   copy_param(DUMP_OUT_DIR);
 
-  printf("done: %s (%zu unreadable page(s), see meta.txt)\n", DUMP_OUT_DIR, failed);
+  say("done: %s (%zu unreadable page(s), see meta.txt)\n", DUMP_OUT_DIR, failed);
   return 0;
 }
