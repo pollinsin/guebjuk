@@ -63,3 +63,16 @@ module twice. `PT_SCE_RELRO` becomes a read-only `PT_LOAD`.
    carry over to a different game build/platform. None were identified; supply the target eboot dump to determine that.
 3. `R6S_SO_PATH` defaults to `/data/r6smenu.so` (the SDK's `dlopen` reads from a path). Whether that path is writable from
    your loader's process is unverified.
+
+## Dumper (`dumper/`, `dist/r6s_dump.elf`)
+
+Payload that dumps the main module of the running game from memory (decrypted there) to `/data/r6s_dump/`.
+Defaults: title `PPSA01396`, cap 1 GiB (`make -C dumper EXTRA_CFLAGS='-DDUMP_TITLE_ID=\"...\"'`).
+Start the game, send `dist/r6s_dump.elf` to the loader, then copy the folder out: `main_module.bin`, `vmmap.txt`,
+`meta.txt` (pid, runtime base VA, size, unreadable pages), `param.json` (raw, for the game version).
+
+Status: compiles; **not run on a console**. Unverified assumptions, all from SDK sources only:
+- module handle `0` = main module (`elfldr.c` uses it as eboot), `mdbg_copyout` returns non-zero on failure,
+  `kern.proc.vmmap` works on your firmware. If the VM map or base lookup fails the tool stops instead of guessing a size.
+- Image size = VM-map entries contiguous from the base with the same path as the first one; check `vmmap.txt` before trusting it.
+- The `param.json` paths are candidates, not verified.
