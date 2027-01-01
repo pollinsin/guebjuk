@@ -85,3 +85,16 @@ Status: compiles; **not run on a console**. Unverified assumptions, all from SDK
   `kernel_mprotect`, reads, then restores the original protection. `meta.txt` reports zero-page counts per region:
   an all-zero text region means the read did not work.
 - All vmmap paths were empty, so contiguity (start == previous end) defines the image.
+
+## SDK version matters (found 2026-01-01)
+
+Payloads built with the ps5-payload-sdk **release zip dated Nov 19** never reached `main()` on
+firmware 0x14420001 (no output, no files, only the loader's own "started" toast). The SDK's `crt1.o`
+runs `__kernel_init()` before `main()` and exits silently if it fails. In that build `__kernel_init`
+is 0xb68 bytes; in the two payloads that do run on the same console (`r6s_find_target.elf`,
+`ztnqmenu`) it is 0xef6 bytes. Rebuilding `crt/` from the SDK git source (commit `ca939c8`,
+Dec 27) and linking against it gives 0xef6. The working hypothesis is that the older crt fails on 14.42;
+this is NOT yet confirmed on the console.
+
+Rebuild recipe: copy the SDK release, run `make -C crt DESTDIR=<copy> install` from the SDK
+source checkout, then build with `PS5_PAYLOAD_SDK=<copy>`.
