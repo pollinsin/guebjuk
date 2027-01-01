@@ -1,0 +1,181 @@
+{
+  "input": {
+    "file": "/root/.claude/uploads/86bd4478-d39f-53bc-b0f5-c476ca040383/dfccfb8f-r6s_v7h.sprx",
+    "size": 355072
+  },
+  "units": {
+    "rva": "virtual address relative to module base",
+    "file_offset": "byte offset in file"
+  },
+  "delta_file_offset_minus_rva": 16384,
+  "tail": {
+    "rva": 425984,
+    "file_offset": 442368,
+    "size": 2176
+  },
+  "imports": [
+    {
+      "name": "sceKernelMkdir",
+      "nid": "1-LFLmRFxxM",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelOpen",
+      "nid": "1G3lF1Gg1k8",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelWrite",
+      "nid": "4wSze92BhLI",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelClose",
+      "nid": "UK2Tl2DWUns",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelRead",
+      "nid": "Cg4srZ6TKbU",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelFsync",
+      "nid": "fTx66l5iWIA",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelRename",
+      "nid": "52NcYU9+lEo",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelMprotect",
+      "nid": "vSMAm3cxYTY",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "scePadReadState",
+      "nid": "YndgXqQVV7c",
+      "lib": "libScePad",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelVirtualQuery",
+      "nid": "rVjRvHJ0X6c",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelGetProcessTime",
+      "nid": "4J2sUJmuHZQ",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "scePthreadCreate",
+      "nid": "6UgtwV+0zb4",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelUsleep",
+      "nid": "1jfXLRVzisc",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "scePthreadJoin",
+      "nid": "onNY9Byn-W8",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceUserServiceGetInitialUser",
+      "nid": "CdWp0oHWGr0",
+      "lib": "libSceUserService",
+      "hash_proven": true
+    },
+    {
+      "name": "scePadGetHandle",
+      "nid": "u1GRHp+oWoY",
+      "lib": "libScePad",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelGetModuleList",
+      "nid": "IuxnUuXk6Bg",
+      "lib": "libkernel",
+      "hash_proven": true
+    },
+    {
+      "name": "sceKernelGetModuleInfo",
+      "nid": "kUpgrXIrz7Q",
+      "lib": "libkernel",
+      "hash_proven": true
+    }
+  ],
+  "exports": [
+    {
+      "name": "module_start",
+      "nid": "BaOKcng8g88",
+      "rva": 175664,
+      "size": 83,
+      "hash_proven": true
+    },
+    {
+      "name": "module_stop",
+      "nid": "KpDMrPHvt3Q",
+      "rva": 176000,
+      "size": 135,
+      "hash_proven": true
+    },
+    {
+      "name": "unresolved_nid_u-ciNzatE-k",
+      "nid": "u-ciNzatE-k",
+      "rva": 176144,
+      "size": 11,
+      "hash_proven": false
+    },
+    {
+      "name": "unresolved_nid_WGA79WXNdNA",
+      "nid": "WGA79WXNdNA",
+      "rva": 176160,
+      "size": 33,
+      "hash_proven": false
+    },
+    {
+      "name": "unresolved_nid_Ll8Xl8vwc8E",
+      "nid": "Ll8Xl8vwc8E",
+      "rva": 176208,
+      "size": 51,
+      "hash_proven": false
+    }
+  ],
+  "needed": [
+    "libkernel.sprx",
+    "libScePad.sprx",
+    "libSceUserService.sprx"
+  ],
+  "relocs": {
+    "rela_dyn": 13,
+    "rela_plt": 18
+  },
+  "unresolved": [
+    "u-ciNzatE-k",
+    "WGA79WXNdNA",
+    "Ll8Xl8vwc8E"
+  ],
+  "output": {
+    "file": "dist/r6smenu.so",
+    "size": 445192
+  }
+}
