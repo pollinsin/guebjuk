@@ -57,6 +57,22 @@ typedef struct app_info {
 
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
+/* Same call/struct as the SDK's samples/notify: on-screen console notification. */
+typedef struct notify_request {
+  char useless1[45];
+  char message[3075];
+} notify_request_t;
+
+int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
+
+static void
+notify(const char *msg) {
+  notify_request_t req;
+  memset(&req, 0, sizeof req);
+  strncpy(req.message, msg, sizeof req.message - 1);
+  sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
+}
+
 /* Candidates only: none of these paths is verified. The first that opens wins. */
 static const char *param_candidates[] = {
   "/user/app/" DUMP_TITLE_ID "/sce_sys/param.json",
@@ -77,6 +93,11 @@ say(const char *fmt, ...) {
   fputs(line, stdout);
   fflush(stdout);
   mkdir(DUMP_OUT_DIR, 0777);
+  /* on-screen only for start, result and errors (not every step) */
+  if(strstr(line, "start:") || strstr(line, "done:") || strstr(line, "failed") ||
+     strstr(line, "not running") || strstr(line, "refusing") || strstr(line, "returned 0")) {
+    notify(line);
+  }
   FILE *f = fopen(DUMP_OUT_DIR "/log.txt", "a");
   if(f) {
     fputs(line, f);
